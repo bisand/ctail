@@ -1,6 +1,7 @@
 export const site = {
 	name: 'ctail',
 	tagline: 'The log viewer that keeps up.',
+	url: 'https://bisand.github.io/ctail',
 	description:
 		'ctail is a fast native macOS log viewer: tail -f with regex color highlighting, tabs, search, 21 themes and an AI assistant. Built for huge files.',
 	github: 'https://github.com/bisand/ctail',
