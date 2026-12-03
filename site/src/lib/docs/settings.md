@@ -11,7 +11,7 @@ Open Settings with **ctail ▸ Settings…** or <kbd>⌘,</kbd>. Changes apply w
 | Setting | Description | Default |
 |---|---|---|
 | Theme | One of the 21 built-in themes, or a custom theme | Catppuccin |
-| Mode | Dark or Light | Dark |
+| Mode | System, Light or Dark. System follows macOS | System |
 | Font size | Log text size in points | 13 |
 | Show line numbers | Gutter with line numbers | On |
 | Word wrap | Wrap long lines instead of scrolling horizontally | Off |
@@ -48,7 +48,7 @@ App Store installs are updated by the App Store; the check is mainly useful for 
 | Setting | Description |
 |---|---|
 | Provider | OpenAI, Anthropic, GitHub Models, GitHub Copilot, Custom, or none |
-| Endpoint | Server URL. Leave empty for the provider default |
+| Endpoint | Full URL requests go to, such as `https://api.openai.com/v1/chat/completions`. Leave empty for the provider default |
 | API key | Key or token. Hidden for Copilot, which signs in with GitHub |
 | Model | Model name. **Fetch** lists what the provider offers |
 

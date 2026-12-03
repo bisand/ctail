@@ -35,6 +35,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, AppActions, NSMenuDele
         buildMenu()
         buildWindow()
         tabs.onTabsChanged = { [weak self] in self?.persistSession() }
+        // A theme following the system rebuilds when macOS switches — by hand, or
+        // on its own under Auto. Setting the appearance ourselves notifies too;
+        // `drawnDark` makes that a no-op.
+        appearanceObservation = NSApp.observe(\.effectiveAppearance) { [weak self] _, _ in
+            DispatchQueue.main.async { self?.appearanceChanged() }
+        }
         debugHooks()
 
         // StoreKit: load Pro entitlement and keep the menu in sync.
@@ -71,7 +77,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, AppActions, NSMenuDele
         // Defensive gate: a Pro theme only applies when Pro is unlocked (covers a
         // hand-edited settings.json too).
         let name = Pro.themeAllowed(settings.theme) ? settings.theme : Pro.fallbackTheme
-        return ThemeCatalog.palette(name: name, mode: settings.themeMode, custom: config.themesDir)
+        return ThemeCatalog.palette(name: name, mode: applyAppearance(), custom: config.themesDir)
+    }
+
+    /// Points the app's appearance at the theme mode and returns the variant to
+    /// draw: "light" and "dark" pin it, "system" clears the override so macOS
+    /// decides. Title bars, menus and the secondary windows follow the same
+    /// appearance, so a light theme never sits under dark chrome.
+    private func applyAppearance() -> String {
+        switch settings.themeMode {
+        case "light": NSApp.appearance = NSAppearance(named: .aqua)
+        case "dark": NSApp.appearance = NSAppearance(named: .darkAqua)
+        default: NSApp.appearance = nil
+        }
+        drawnDark = Self.appearanceIsDark()
+        return drawnDark ? "dark" : "light"
+    }
+
+    private static func appearanceIsDark() -> Bool {
+        NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+    }
+
+    /// Whether the content was last built in the dark variant.
+    private var drawnDark = true
+    private var appearanceObservation: NSKeyValueObservation?
+
+    /// The effective appearance changed; only a change of variant rebuilds.
+    private func appearanceChanged() {
+        guard tabs != nil, Self.appearanceIsDark() != drawnDark else { return }
+        rebuildContent()
     }
 
     // MARK: - Window
@@ -83,6 +117,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, AppActions, NSMenuDele
                           styleMask: [.titled, .closable, .miniaturizable, .resizable],
                           backing: .buffered, defer: false)
         window.title = "ctail"
+        // We hold it strongly; AppKit's release-on-close would leave that reference dangling,
+        // and quitting after the last window closes reads its frame to save the session.
+        window.isReleasedWhenClosed = false
         window.titlebarAppearsTransparent = true
         // Restore saved geometry, else center.
         let w = settings.window
@@ -132,10 +169,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, AppActions, NSMenuDele
 
     private func installController() {
         window.backgroundColor = palette.background
-        // Match the system chrome (title bars, secondary windows, menus) to the theme
-        // mode; otherwise a light theme under a dark system appearance gets white
-        // title text on a light window and dark Settings/Profiles windows.
-        NSApp.appearance = NSAppearance(named: settings.themeMode == "light" ? .aqua : .darkAqua)
         tabs?.shutdown()        // stop the outgoing controller's tailers before replacing it
         tabs = TabController(config: config, settings: settings, palette: palette, bookmarks: bookmarks)
         tabs.onActiveFileChanged = { [weak self] path in
@@ -160,13 +193,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, AppActions, NSMenuDele
 
     func findInLog() { tabs.openSearch() }
 
-    func toggleTheme() {
-        updateSettings { $0.themeMode = ($0.themeMode == "light") ? "dark" : "light" }
+    /// View ▸ Theme ▸ System / Light / Dark; the item carries its mode.
+    @objc private func setThemeMode(_ sender: NSMenuItem) {
+        guard let mode = sender.representedObject as? String else { return }
+        updateSettings { $0.themeMode = mode }
         rebuildContent()
+        syncViewMenu()
     }
 
     /// Rebuilds the content (new palette/font/intervals) while preserving the
-    /// open files and active tab. Used by Toggle Theme and Settings.
+    /// open files and active tab. Used by the Theme menu, Settings and a system
+    /// appearance change.
     private func rebuildContent() {
         let paths = tabs.openPaths
         let activeIdx = tabs.active
@@ -187,6 +224,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, AppActions, NSMenuDele
                 // default and prompts the paywall.
                 let pickedLockedTheme = !Pro.themeAllowed(new.theme)
                 if pickedLockedTheme { new.theme = Pro.fallbackTheme }
+                // The form edited a copy taken when it opened; the session has
+                // moved on since — tabs opened and closed, files recently used.
+                let current = config.loadSettings()
+                new.tabs = current.tabs
+                new.lastActiveTabPath = current.lastActiveTabPath
+                new.recentFiles = current.recentFiles
+                new.window = current.window
                 config.saveSettings(new)
                 self.settings = new
                 self.rebuildContent()
@@ -199,11 +243,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, AppActions, NSMenuDele
     }
     private var settingsWindow: SettingsWindowController?
 
+    /// Makes `name` the profile that colours the logs, from the View menu, the
+    /// Profiles window or the AI assistant.
+    private func applyProfile(_ name: String) {
+        updateSettings { $0.activeProfile = name }
+        rebuildContent()      // apply the newly active profile's rules
+        profilesWindow?.reload(active: name)
+    }
+
+    @objc private func selectProfile(_ sender: NSMenuItem) {
+        if let name = sender.representedObject as? String { applyProfile(name) }
+    }
+
     func showProfiles() {
-        let controller = ProfilesWindowController(config: config, palette: palette) { [weak self] name in
-            guard let self else { return }
-            self.updateSettings { $0.activeProfile = name }
-            self.rebuildContent()      // apply the newly active profile's rules
+        let controller = ProfilesWindowController(config: config, palette: palette,
+                                                  activeProfile: settings.activeProfile) { [weak self] name in
+            self?.applyProfile(name)
         }
         profilesWindow = controller
         controller.showWindow(nil)
@@ -211,8 +266,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, AppActions, NSMenuDele
     }
     private var profilesWindow: ProfilesWindowController?
 
-    @objc func copySelection() { tabs.copyActiveSelection() }
-    @objc func selectAllLines() { tabs.selectAllActive() }
+    // Standard actions sent to the first responder, so a focused text field handles them before the log does.
+    @objc func copy(_ sender: Any?) { tabs.copyActiveSelection() }
+    @objc func selectAll(_ sender: Any?) { tabs.selectAllActive() }
     @objc private func closeActiveTab() { tabs.close(tabs.active) }
     @objc private func reopenTab() { tabs.reopenClosed() }
     @objc private func clearRecent() { config.clearRecentFiles() }
@@ -261,11 +317,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, AppActions, NSMenuDele
         let controller = AIAssistantWindowController(
             settings: config.loadSettings(), config: config,
             logProvider: { [weak self] in self?.tabs.activeLogContext() ?? "" },
-            onProfileGenerated: { [weak self] name in
-                guard let self else { return }
-                self.updateSettings { $0.activeProfile = name }
-                self.rebuildContent()
-            })
+            onProfileGenerated: { [weak self] name in self?.applyProfile(name) })
         aiWindow = controller
         controller.showWindow(nil)
         controller.window?.makeKeyAndOrderFront(nil)
@@ -308,6 +360,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, AppActions, NSMenuDele
         unlockProItem?.isHidden = Pro.isUnlocked
         restoreItem?.isHidden = Pro.isUnlocked
         proActiveItem?.isHidden = !Pro.isUnlocked
+        // Launch resolves the theme before StoreKit has answered, so a Pro theme
+        // falls back to the free one until here; redraw it now that Pro is known.
+        if !Pro.freeThemes.contains(settings.theme) { rebuildContent() }
     }
     private weak var unlockProItem: NSMenuItem?
     private weak var restoreItem: NSMenuItem?
@@ -447,8 +502,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, AppActions, NSMenuDele
         // Edit menu.
         let editItem = NSMenuItem(); main.addItem(editItem)
         let editMenu = NSMenu(title: "Edit")
-        editMenu.addItem(withTitle: "Copy", action: #selector(copySelection), keyEquivalent: "c")
-        editMenu.addItem(withTitle: "Select All", action: #selector(selectAllLines), keyEquivalent: "a")
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editMenu.addItem(.separator())
         editMenu.addItem(withTitle: "Find…", action: #selector(findInLog), keyEquivalent: "f")
         editItem.submenu = editMenu
@@ -465,7 +525,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, AppActions, NSMenuDele
         wrap.target = self
         lineNumbersItem = lineNums; wordWrapItem = wrap
         viewMenu.addItem(.separator())
-        viewMenu.addItem(withTitle: "Toggle Theme", action: #selector(toggleTheme), keyEquivalent: "")
+        let themeItem = viewMenu.addItem(withTitle: "Theme", action: nil, keyEquivalent: "")
+        let themeMenu = NSMenu(title: "Theme")
+        for (title, mode) in [("System", "system"), ("Light", "light"), ("Dark", "dark")] {
+            let item = themeMenu.addItem(withTitle: title, action: #selector(setThemeMode(_:)), keyEquivalent: "")
+            item.representedObject = mode
+            item.target = self
+            themeModeItems.append(item)
+        }
+        themeItem.submenu = themeMenu
+        let profileItem = viewMenu.addItem(withTitle: "Profile", action: nil, keyEquivalent: "")
+        let profileMenu = NSMenu(title: "Profile")
+        profileMenu.delegate = self                // listed on open, so new profiles appear
+        profileItem.submenu = profileMenu
+        self.profileMenu = profileMenu
         viewMenu.addItem(withTitle: "Profiles & Rules…", action: #selector(showProfiles), keyEquivalent: "")
         viewItem.submenu = viewMenu
 
@@ -492,11 +565,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, AppActions, NSMenuDele
 
     private var lineNumbersItem: NSMenuItem?
     private var wordWrapItem: NSMenuItem?
+    private var themeModeItems: [NSMenuItem] = []
 
     /// Checkmarks mirror the persisted settings; called after any change to them.
     private func syncViewMenu() {
         lineNumbersItem?.state = settings.showLineNumbers ? .on : .off
         wordWrapItem?.state = settings.wordWrap ? .on : .off
+        for item in themeModeItems {
+            item.state = (item.representedObject as? String) == settings.themeMode ? .on : .off
+        }
     }
 
     @objc private func toggleLineNumbers() {
@@ -518,9 +595,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, AppActions, NSMenuDele
         syncViewMenu()
     }
 
-    /// Repopulate Open Recent each time it opens.
+    private weak var profileMenu: NSMenu?
+
+    /// Repopulate View ▸ Profile and Open Recent each time they open.
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
+        if menu === profileMenu {
+            for name in config.listProfiles() {
+                let item = menu.addItem(withTitle: name, action: #selector(selectProfile(_:)), keyEquivalent: "")
+                item.representedObject = name
+                item.target = self
+                item.state = name == settings.activeProfile ? .on : .off
+            }
+            menu.addItem(.separator())
+            menu.addItem(withTitle: "Profiles & Rules…", action: #selector(showProfiles), keyEquivalent: "").target = self
+            return
+        }
         let recents = config.recentFiles()
         if recents.isEmpty {
             menu.addItem(withTitle: "(empty)", action: nil, keyEquivalent: "").isEnabled = false

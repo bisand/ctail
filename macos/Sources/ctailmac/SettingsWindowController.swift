@@ -13,20 +13,20 @@ final class SettingsWindowController: NSWindowController, NSToolbarDelegate {
     // Controls we read back on save.
     private let themePopup = NSPopUpButton()
     private let modePopup = NSPopUpButton()
-    private let fontField = NSTextField()
-    private let pollField = NSTextField()
-    private let bufferField = NSTextField()
-    private let scrollbackField = NSTextField()
-    private let timeoutField = NSTextField()
+    private let fontField = NSTextField(string: "")
+    private let pollField = NSTextField(string: "")
+    private let bufferField = NSTextField(string: "")
+    private let scrollbackField = NSTextField(string: "")
+    private let timeoutField = NSTextField(string: "")
     private let lineNumbers = NSButton(checkboxWithTitle: "Show line numbers", target: nil, action: nil)
     private let wordWrap = NSButton(checkboxWithTitle: "Word wrap", target: nil, action: nil)
     private let restoreTabs = NSButton(checkboxWithTitle: "Restore tabs on launch", target: nil, action: nil)
     private let newTabPopup = NSPopUpButton()
     private let disableUpdates = NSButton(checkboxWithTitle: "Disable update check", target: nil, action: nil)
-    private let updateIntervalField = NSTextField()
+    private let updateIntervalField = NSTextField(string: "")
     private let aiProviderPopup = NSPopUpButton()
-    private let aiEndpointField = NSTextField()
-    private let aiKeyField = NSSecureTextField()
+    private let aiEndpointField = NSTextField(string: "")
+    private let aiKeyField = NSSecureTextField(string: "")
     private let aiModelField = NSComboBox()                 // editable: pick a listed model or type one
     private let fetchModelsButton = NSButton(title: "Fetch", target: nil, action: nil)
     // AI rows we show/hide per provider (CLI tools have no endpoint/key; Copilot
@@ -85,7 +85,7 @@ final class SettingsWindowController: NSWindowController, NSToolbarDelegate {
         for v in [themePopup, modePopup, newTabPopup, aiProviderPopup] {
             v.translatesAutoresizingMaskIntoConstraints = false
         }
-        modePopup.addItems(withTitles: ["dark", "light"])
+        modePopup.addItems(withTitles: ["system", "light", "dark"])
         newTabPopup.addItems(withTitles: ["end", "afterActive"])
         // CLI tools (claude/codex) only run outside the App Sandbox, so hide them
         // in the App Store build.
@@ -161,6 +161,9 @@ final class SettingsWindowController: NSWindowController, NSToolbarDelegate {
         aiEndpointRow?.isHidden = isCLI || isNone               // CLI runs a local binary
         aiKeyRow?.isHidden = isCLI || isNone || provider == "copilot"  // Copilot uses OAuth
         aiModelRow?.isHidden = isNone
+        // The endpoint is the full URL requests go to; empty uses the provider's default.
+        let fallback = AIService.defaultEndpoint(for: provider)
+        aiEndpointField.placeholderString = fallback.isEmpty ? "https://host/v1/chat/completions" : fallback
     }
 
     /// Fetches the provider's model list into the combo box (keeping the current

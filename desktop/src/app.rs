@@ -13,16 +13,19 @@ use crate::statusbar::StatusBar;
 use crate::tabbar::{TabBar, TabItem};
 use crate::theme;
 use ctail_core::{
-    check_for_update, resolve_palette, AppSettings, ConfigStore, Counters, FileSearch,
-    FileSearchEvents, FileSearchQuery, FileSearchStatus, LogLine, Rule, SearchMatcher, TabState,
-    Tailer, TailerEvents, TailerOptions, UpdateCheck,
+    check_for_update, AppSettings, ConfigStore, Counters, FileSearch, FileSearchEvents,
+    FileSearchQuery, FileSearchStatus, LogLine, Rule, SearchMatcher, TabState, Tailer,
+    TailerEvents, TailerOptions, UpdateCheck,
 };
-use denise::{DamageTracker, ElementState, Frame, InputEvent, KeyCode, Modifiers, Rect, Size};
+use denise::{
+    BufferAge, DamageTracker, ElementState, Frame, InputEvent, KeyCode, Modifiers, Pen, Point,
+    Rect, Size,
+};
 use denise_text::TextStyle;
-use denise_ui::widgets::{open_menu, open_menu_at, MenuBar, MenuItem};
+use denise_ui::widgets::{open_menu, open_menu_at, Menu, MenuBar, MenuEvent, MenuItem};
 use denise_ui::Anchors;
 use denise_ui::{NodeId, Ui};
-use denise_winit::{DeniseApp, Modality, WindowRequest};
+use denise_winit::{DeniseApp, Modality, Present, WindowConfig, WindowRequest};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -39,8 +42,44 @@ pub enum Msg {
     Search(SearchMsg),
     /// A menu-bar title was pressed.
     Menu(usize),
-    /// A row of whichever menu is open was chosen.
-    MenuPick(usize),
+    /// Whichever menu is open reports a choice, a slide to another title,
+    /// or a press that dismissed it.
+    MenuEvent(MenuEvent),
+}
+
+/// The rows of a menu and what each does, in the order the menu numbers
+/// them: a submenu's own row, then its rows, then the row after it.
+#[derive(Default)]
+struct Entries {
+    items: Vec<MenuItem>,
+    actions: Vec<Action>,
+}
+
+impl Entries {
+    fn item(&mut self, item: MenuItem, action: Action) {
+        self.items.push(item);
+        self.actions.push(action);
+    }
+
+    fn rule(&mut self) {
+        self.item(MenuItem::separator(), Action::None);
+    }
+
+    /// A row that opens the rows `fill` adds beside it. Greyed out when it
+    /// would open nothing.
+    fn submenu(&mut self, label: &str, fill: impl FnOnce(&mut Entries)) {
+        let mut sub = Entries::default();
+        fill(&mut sub);
+        let enabled = sub.items.iter().any(|i| i.enabled);
+        self.items
+            .push(MenuItem::submenu(label, sub.items).enabled(enabled));
+        self.actions.push(Action::None);
+        self.actions.extend(sub.actions);
+    }
+
+    fn into_parts(self) -> (Vec<MenuItem>, Vec<Action>) {
+        (self.items, self.actions)
+    }
 }
 
 /// What a menu row does. Kept beside the entries the popup was built from, so
@@ -60,7 +99,8 @@ enum Action {
     Find,
     ToggleLineNumbers,
     ToggleWordWrap,
-    ToggleTheme,
+    /// View ▸ Theme: "system", "light" or "dark".
+    ThemeMode(&'static str),
     Profiles,
     Settings,
     CheckUpdates,
@@ -114,6 +154,18 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// How often the status bar re-reads the process's memory footprint.
 const MEMORY_INTERVAL: Duration = Duration::from_secs(2);
+
+/// How long a new window size must hold before it is saved.
+const RESIZE_SETTLE: Duration = Duration::from_millis(500);
+
+/// The part of the settings a session owns: the open tabs with their names
+/// and colours, which one is showing, and the window's size.
+#[derive(PartialEq)]
+struct Session {
+    tabs: Vec<(String, String, String)>,
+    active: usize,
+    window: Size,
+}
 
 /// The colours a tab can be marked with, matching the macOS app's set.
 const TAB_COLORS: [(&str, &str); 6] = [
@@ -218,6 +270,8 @@ pub struct App {
     menubar: NodeId,
     /// What each row of the open menu does.
     menu_actions: Vec<Action>,
+    /// The open menu's node, for the debug hooks that hover its rows.
+    menu: Option<NodeId>,
     /// The tab a context menu was opened on.
     context_tab: Option<usize>,
     /// Set while a rename prompt is open, with the tab it will rename.
@@ -232,6 +286,13 @@ pub struct App {
     /// A sideways offset a snapshot asked for, applied to the active view as
     /// its lines arrive (the clamp needs a painted width and a widest line).
     debug_scroll_x: Option<i32>,
+    /// `CTAIL_DEBUG_SCROLL_Y`: scrolls of that many pixels fed to the log one
+    /// per frame, cycling through the list — a gesture that never ends, for
+    /// measuring what a frame of scrolling costs without a hand on the
+    /// trackpad. Empty when unset.
+    debug_scroll_y: Vec<f32>,
+    /// Frames the synthetic gesture has run for.
+    debug_frame: usize,
     search: SearchBar,
     /// Validity and emptiness of the query the views are showing, so stepping
     /// through matches keeps reporting "bad regex" rather than a technically
@@ -259,6 +320,9 @@ pub struct App {
     settings_rx: Receiver<Option<AppSettings>>,
     /// Windows asked for this frame; the backend takes them after `update`.
     pending_windows: Vec<WindowRequest>,
+    /// What draws the pixels: the GPU, or the software rasteriser when no
+    /// adapter can present. Every window this one opens draws the same way.
+    present: Present,
     /// One Settings window at a time — a second would edit a stale copy.
     settings_open: bool,
     /// The Profiles window says here whenever the rules on disk changed.
@@ -269,25 +333,36 @@ pub struct App {
     closed: Vec<String>,
     /// The window's size, kept current so it can be saved on the way out.
     window: Size,
+    /// The session as last written to settings. Anything that changes it —
+    /// a tab opened, closed, moved, renamed or coloured, another tab chosen,
+    /// the window resized — is saved as it happens, because the way out is
+    /// not always ours to see: ⌘Q on macOS goes to the system's own Quit,
+    /// which ends the process without a close request.
+    saved_session: Option<Session>,
+    /// When the window's size last moved away from the saved one; a resize
+    /// is saved once the drag has come to rest rather than once per event.
+    resized_at: Option<Instant>,
+    /// Off for an offscreen snapshot, whose debug file is not a session.
+    saves_session: bool,
+    /// `CTAIL_DEBUG_MENU_CYCLE`: toggles left, and when the next one is due.
+    debug_menu_cycle: Option<(u32, Instant)>,
     scale: f32,
     title: String,
     started: Instant,
     clipboard: Option<arboard::Clipboard>,
+    /// Word from the operating system when it switches between light and
+    /// dark, so a window following the system switches with it. `None` where
+    /// nothing can be watched.
+    system_theme: Option<dark_light::Watcher>,
     exit: bool,
 }
 
 impl App {
-    pub fn new(size: Size, scale: f32, files: Vec<String>) -> Self {
+    pub fn new(size: Size, scale: f32, files: Vec<String>, present: Present) -> Self {
         let config = ConfigStore::new(None);
         config.ensure_default_profile();
         let settings = config.load_settings();
-        let palette = resolve_palette(
-            &settings.theme,
-            &settings.theme_mode,
-            Some(config.themes_dir()),
-        );
-        let theme =
-            theme::from_palette(&settings.theme, &settings.theme_mode, &palette).scaled(scale);
+        let theme = theme::for_settings(&settings, config.themes_dir()).scaled(scale);
         let px = |v: f32| (v * scale + 0.5) as u16;
         let s = |v: i32| (v as f32 * scale + 0.5) as i32;
 
@@ -408,6 +483,7 @@ impl App {
             strip,
             menubar,
             menu_actions: Vec::new(),
+            menu: None,
             context_tab: None,
             renaming: None,
             prompt_tx,
@@ -415,6 +491,8 @@ impl App {
             status,
             memory_at: Instant::now(),
             debug_scroll_x: None,
+            debug_scroll_y: Vec::new(),
+            debug_frame: 0,
             search,
             search_valid: true,
             search_empty: true,
@@ -430,6 +508,7 @@ impl App {
             settings_tx,
             settings_rx,
             pending_windows: Vec::new(),
+            present,
             settings_open: false,
             profiles_tx,
             profiles_rx,
@@ -440,6 +519,11 @@ impl App {
             title: "ctail".into(),
             started: Instant::now(),
             clipboard: arboard::Clipboard::new().ok(),
+            system_theme: dark_light::subscribe().ok(),
+            saved_session: None,
+            resized_at: None,
+            saves_session: true,
+            debug_menu_cycle: None,
             exit: false,
         };
         if files.is_empty() {
@@ -454,17 +538,50 @@ impl App {
         app
     }
 
+    /// One trace line per painted frame, with the log view's position, when
+    /// `CTAIL_DEBUG_SCROLL_TRACE` is set.
+    fn trace_frame(&self, path: &str, started: Instant) {
+        if !crate::trace::enabled() {
+            return;
+        }
+        let view = self
+            .tabs
+            .get(self.active)
+            .and_then(|tab| self.ui.widget::<LogView<Msg>>(tab.view))
+            .map(|v| v.trace_position());
+        crate::trace::log(format_args!(
+            "frame {path} paint_us={} view={view:?}",
+            started.elapsed().as_micros()
+        ));
+    }
+
     /// Development affordances, driven by the environment because this window
     /// cannot be scripted from outside without accessibility permission:
     /// `CTAIL_DEBUG_SCROLL_X` scrolls the log that many pixels sideways,
     /// `CTAIL_DEBUG_SEARCH` opens the find bar on that query,
     /// `CTAIL_DEBUG_SEARCH_STEP` presses ↓ that many times (negative for ↑),
     /// `CTAIL_DEBUG_SEARCH_FILTER` starts it in filter mode, and
-    /// `CTAIL_DEBUG_SETTINGS` / `CTAIL_DEBUG_PROFILES` open those windows.
+    /// `CTAIL_DEBUG_SETTINGS` / `CTAIL_DEBUG_PROFILES` open those windows,
+    /// `CTAIL_DEBUG_SCROLL_Y` scrolls the log by those pixels, one per frame,
+    /// `CTAIL_DEBUG_SCROLL_TRACE` is a file to log scroll events and painted
+    /// frames to (see `trace.rs`), and `CTAIL_DEBUG_MENU_CYCLE` opens and
+    /// closes the File menu that many times, printing the footprint.
     fn debug_hooks(&mut self) {
         self.debug_scroll_x = std::env::var("CTAIL_DEBUG_SCROLL_X")
             .ok()
             .and_then(|v| v.parse().ok());
+        self.debug_scroll_y = std::env::var("CTAIL_DEBUG_SCROLL_Y")
+            .ok()
+            .map(|v| v.split(',').filter_map(|d| d.trim().parse().ok()).collect())
+            .unwrap_or_default();
+        // From three seconds in — the window up and drawn — the File menu
+        // opens and closes once a second, this many times, and the footprint
+        // is printed before each: what a menu costs, measured on the real
+        // surface rather than an offscreen one.
+        self.debug_menu_cycle = std::env::var("CTAIL_DEBUG_MENU_CYCLE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map(|n| (n, Instant::now() + Duration::from_secs(3)));
         if std::env::var_os("CTAIL_DEBUG_SETTINGS").is_some() {
             self.open_settings();
         }
@@ -527,6 +644,11 @@ impl App {
             },
         );
         tailer.start();
+        // The first read lands in a moment; the memory figure should follow
+        // it then rather than at the next two-second tick.
+        self.memory_at = self
+            .memory_at
+            .min(Instant::now() + Duration::from_millis(250));
         self.config.add_recent_file(&path, 15);
         let saved = self
             .config
@@ -791,87 +913,99 @@ impl App {
 
     /// The rows of one menu-bar menu, and what each of them does.
     fn menu_entries(&self, which: usize) -> (Vec<MenuItem>, Vec<Action>) {
-        let mut rows: Vec<(MenuItem, Action)> = Vec::new();
+        let mut e = Entries::default();
         match which {
             0 => {
-                rows.push((
+                e.item(
                     MenuItem::new("Open…").with_shortcut("Cmd+O"),
                     Action::OpenFile,
-                ));
-                let has_tabs = !self.tabs.is_empty();
-                rows.push((
+                );
+                e.rule();
+                e.item(
                     MenuItem::new("Close Tab")
                         .with_shortcut("Cmd+W")
-                        .enabled(has_tabs),
+                        .enabled(!self.tabs.is_empty()),
                     Action::CloseTab,
-                ));
-                rows.push((
+                );
+                e.item(
                     MenuItem::new("Reopen Closed Tab")
                         .with_shortcut("Cmd+Shift+T")
                         .enabled(!self.closed.is_empty()),
                     Action::ReopenTab,
-                ));
+                );
+                e.rule();
                 let recent = self.config.recent_files();
-                rows.push((MenuItem::heading("Recent"), Action::None));
-                if recent.is_empty() {
-                    rows.push((MenuItem::new("(empty)").disabled(), Action::None));
-                } else {
-                    for path in recent.iter().take(8) {
+                e.submenu("Recent", |e| {
+                    for path in recent.iter().take(10) {
                         let name = std::path::Path::new(path)
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_else(|| path.clone());
-                        rows.push((MenuItem::new(name), Action::OpenRecent(path.clone())));
+                        e.item(MenuItem::new(name), Action::OpenRecent(path.clone()));
                     }
-                    rows.push((MenuItem::new("Clear Recent"), Action::ClearRecent));
-                }
-                rows.push((MenuItem::new("Quit").with_shortcut("Cmd+Q"), Action::Quit));
+                    if !recent.is_empty() {
+                        e.rule();
+                        e.item(MenuItem::new("Clear Recent"), Action::ClearRecent);
+                    }
+                });
+                e.rule();
+                e.item(MenuItem::new("Quit").with_shortcut("Cmd+Q"), Action::Quit);
             }
             1 => {
-                rows.push((MenuItem::new("Copy").with_shortcut("Cmd+C"), Action::Copy));
-                rows.push((
+                e.item(MenuItem::new("Copy").with_shortcut("Cmd+C"), Action::Copy);
+                e.item(
                     MenuItem::new("Select All").with_shortcut("Cmd+A"),
                     Action::SelectAll,
-                ));
-                rows.push((MenuItem::new("Find…").with_shortcut("Cmd+F"), Action::Find));
+                );
+                e.rule();
+                e.item(MenuItem::new("Find…").with_shortcut("Cmd+F"), Action::Find);
             }
             2 => {
                 let settings = self.config.load_settings();
-                rows.push((
+                e.item(
                     MenuItem::new("Show Line Numbers")
                         .with_shortcut("Cmd+Shift+L")
                         .checked(settings.show_line_numbers),
                     Action::ToggleLineNumbers,
-                ));
-                rows.push((
+                );
+                e.item(
                     MenuItem::new("Word Wrap")
                         .with_shortcut("Cmd+Alt+W")
                         .checked(settings.word_wrap),
                     Action::ToggleWordWrap,
-                ));
-                rows.push((
-                    MenuItem::new("Light Theme").checked(settings.theme_mode == "light"),
-                    Action::ToggleTheme,
-                ));
-                rows.push((
+                );
+                e.rule();
+                e.submenu("Theme", |e| {
+                    for (label, mode) in
+                        [("System", "system"), ("Light", "light"), ("Dark", "dark")]
+                    {
+                        e.item(
+                            MenuItem::new(label).checked(settings.theme_mode == mode),
+                            Action::ThemeMode(mode),
+                        );
+                    }
+                });
+                e.rule();
+                e.item(
                     MenuItem::new("Profiles & Rules…").with_shortcut("Cmd+R"),
                     Action::Profiles,
-                ));
-                rows.push((
+                );
+                e.item(
                     MenuItem::new("Settings…").with_shortcut("Cmd+,"),
                     Action::Settings,
-                ));
+                );
             }
-            3 => rows.push((
+            3 => e.item(
                 MenuItem::new("AI Assistant…").with_shortcut("Cmd+Shift+A"),
                 Action::Assistant,
-            )),
+            ),
             _ => {
-                rows.push((MenuItem::new("Check for Updates…"), Action::CheckUpdates));
-                rows.push((MenuItem::new("About ctail"), Action::About));
+                e.item(MenuItem::new("Check for Updates…"), Action::CheckUpdates);
+                e.rule();
+                e.item(MenuItem::new("About ctail"), Action::About);
             }
         }
-        rows.into_iter().unzip()
+        e.into_parts()
     }
 
     /// The rows of a tab's right-click menu.
@@ -883,38 +1017,46 @@ impl App {
         } else {
             "Show in File Manager"
         };
-        let mut rows = vec![
-            (MenuItem::new("Rename…"), Action::TabRename),
-            (MenuItem::new("Refresh"), Action::TabRefresh),
-            (MenuItem::new("Change File Path…"), Action::TabChangePath),
-            (MenuItem::new("Copy Path"), Action::TabCopyPath),
-            (MenuItem::new(reveal), Action::TabReveal),
-            (MenuItem::new("Close Tab"), Action::TabClose),
-            (MenuItem::heading("Colour"), Action::None),
-        ];
         let current = self
             .context_tab
             .and_then(|i| self.tabs.get(i))
             .map(|t| t.color.clone())
             .unwrap_or_default();
-        for (name, hex) in TAB_COLORS {
-            rows.push((
-                MenuItem::new(name).checked(current == hex),
-                Action::TabColor(hex.to_string()),
-            ));
-        }
-        rows.push((
-            MenuItem::new("None").checked(current.is_empty()),
-            Action::TabColor(String::new()),
-        ));
-        rows.into_iter().unzip()
+        let mut e = Entries::default();
+        e.item(MenuItem::new("Rename…"), Action::TabRename);
+        e.item(MenuItem::new("Refresh"), Action::TabRefresh);
+        e.rule();
+        e.item(MenuItem::new("Change File Path…"), Action::TabChangePath);
+        e.item(MenuItem::new("Copy Path"), Action::TabCopyPath);
+        e.item(MenuItem::new(reveal), Action::TabReveal);
+        e.rule();
+        e.submenu("Colour", |e| {
+            for (name, hex) in TAB_COLORS {
+                e.item(
+                    MenuItem::new(name).checked(current == hex),
+                    Action::TabColor(hex.to_string()),
+                );
+            }
+            e.rule();
+            e.item(
+                MenuItem::new("None").checked(current.is_empty()),
+                Action::TabColor(String::new()),
+            );
+        });
+        e.rule();
+        e.item(MenuItem::new("Close Tab"), Action::TabClose);
+        e.into_parts()
     }
 
     pub(crate) fn open_menu(&mut self, which: usize) {
         self.context_tab = None;
+        // Sliding along the bar closes the menu that was up before this one
+        // opens; opening over it would stack two.
+        self.ui.close_popup();
         let (entries, actions) = self.menu_entries(which);
         self.menu_actions = actions;
-        if open_menu(&mut self.ui, self.menubar, which, &entries, Msg::MenuPick).is_some() {
+        self.menu = open_menu(&mut self.ui, self.menubar, which, &entries, Msg::MenuEvent);
+        if self.menu.is_some() {
             if let Some(bar) = self.ui.widget_mut::<MenuBar<Msg>>(self.menubar) {
                 bar.set_open(Some(which));
             }
@@ -925,11 +1067,25 @@ impl App {
     /// Drops the menu bar's highlight when a menu closes, however it closed.
     fn close_menu(&mut self) {
         self.ui.close_popup();
-        if let Some(bar) = self.ui.widget_mut::<MenuBar<Msg>>(self.menubar) {
-            if bar.open().is_some() {
+        self.sync_menubar();
+    }
+
+    /// The bar's title stays lit only while a menu is up. Escape closes the
+    /// popup inside the toolkit without a word, so this is asked every frame
+    /// as well as on every close.
+    fn sync_menubar(&mut self) {
+        if self.ui.popup_open() {
+            return;
+        }
+        let lit = self
+            .ui
+            .widget::<MenuBar<Msg>>(self.menubar)
+            .is_some_and(|bar| bar.open().is_some());
+        if lit {
+            if let Some(bar) = self.ui.widget_mut::<MenuBar<Msg>>(self.menubar) {
                 bar.set_open(None);
-                self.ui.invalidate(self.menubar);
             }
+            self.ui.invalidate(self.menubar);
         }
     }
 
@@ -957,11 +1113,33 @@ impl App {
         let (entries, actions) = self.tab_menu_entries();
         self.menu_actions = actions;
         let style = TextStyle::built_in(self.menu_px());
-        open_menu_at(&mut self.ui, self.strip, at, &entries, style, Msg::MenuPick);
+        self.menu = open_menu_at(
+            &mut self.ui,
+            self.strip,
+            at,
+            &entries,
+            style,
+            Msg::MenuEvent,
+        );
     }
 
     fn menu_px(&self) -> u16 {
         (13.0 * self.scale + 0.5) as u16
+    }
+
+    /// Moves the pointer onto row `row` of panel `panel` of the open menu,
+    /// for a snapshot of a menu with a submenu open.
+    pub(crate) fn debug_hover_menu(&mut self, panel: usize, row: usize) {
+        let Some(rect) = self
+            .menu
+            .and_then(|id| self.ui.widget::<Menu<Msg>>(id))
+            .and_then(|menu| menu.row_rect(panel, row))
+        else {
+            return;
+        };
+        self.ui.handle(&[InputEvent::PointerMoved {
+            position: Point::new(rect.x + rect.width / 2, rect.y + rect.height / 2),
+        }]);
     }
 
     // --- session ---------------------------------------------------------
@@ -1014,6 +1192,47 @@ impl App {
             .map(|t| t.path.clone())
             .unwrap_or_default();
         self.config.save_settings(&s);
+        self.saved_session = Some(self.session());
+        self.resized_at = None;
+    }
+
+    /// What [`persist`](Self::persist) writes, to compare against the last
+    /// write.
+    fn session(&self) -> Session {
+        Session {
+            tabs: self
+                .tabs
+                .iter()
+                .map(|t| (t.path.clone(), t.label.clone(), t.color.clone()))
+                .collect(),
+            active: self.active,
+            window: self.window,
+        }
+    }
+
+    /// Leaves the saved session alone, for an offscreen snapshot.
+    pub fn without_saving_session(&mut self) {
+        self.saves_session = false;
+    }
+
+    /// Saves the session when it has changed since it was last saved: tabs at
+    /// once, a window size once it has held still for a moment.
+    fn keep_session(&mut self) {
+        let now = self.session();
+        let Some(saved) = &self.saved_session else {
+            self.persist();
+            return;
+        };
+        if *saved == now {
+            self.resized_at = None;
+        } else if saved.tabs != now.tabs || saved.active != now.active {
+            self.persist();
+        } else {
+            let since = *self.resized_at.get_or_insert_with(Instant::now);
+            if since.elapsed() >= RESIZE_SETTLE {
+                self.persist();
+            }
+        }
     }
 
     // --- tabs ------------------------------------------------------------
@@ -1042,6 +1261,17 @@ impl App {
 
     // --- settings --------------------------------------------------------
 
+    /// A secondary window's configuration, drawing the way this one does: a
+    /// GPU window opening a software one would be two present paths in one
+    /// process for no reason, and a software fallback that opened GPU windows
+    /// would fail the same way the main one did.
+    fn on_same_surface(&self, config: WindowConfig) -> WindowConfig {
+        WindowConfig {
+            present: self.present,
+            ..config
+        }
+    }
+
     fn open_settings(&mut self) {
         if self.settings_open {
             return;
@@ -1049,9 +1279,10 @@ impl App {
         self.settings_open = true;
         let tx = self.settings_tx.clone();
         self.pending_windows.push(
-            WindowRequest::new(SettingsWindow::config(), move |size, scale| {
-                SettingsWindow::new(size, scale, tx)
-            })
+            WindowRequest::new(
+                self.on_same_surface(SettingsWindow::config()),
+                move |size, scale| SettingsWindow::new(size, scale, tx),
+            )
             .with_modality(Modality::Owned),
         );
     }
@@ -1071,9 +1302,10 @@ impl App {
             .unwrap_or_default();
         let tx = self.assistant_tx.clone();
         self.pending_windows.push(
-            WindowRequest::new(AssistantWindow::config(), move |size, scale| {
-                AssistantWindow::new(size, scale, log, tx)
-            })
+            WindowRequest::new(
+                self.on_same_surface(AssistantWindow::config()),
+                move |size, scale| AssistantWindow::new(size, scale, log, tx),
+            )
             .with_modality(Modality::Owned),
         );
     }
@@ -1084,10 +1316,12 @@ impl App {
         }
         self.profiles_open = true;
         let tx = self.profiles_tx.clone();
+        let present = self.present;
         self.pending_windows.push(
-            WindowRequest::new(ProfilesWindow::config_window(), move |size, scale| {
-                ProfilesWindow::new(size, scale, tx)
-            })
+            WindowRequest::new(
+                self.on_same_surface(ProfilesWindow::config_window()),
+                move |size, scale| ProfilesWindow::new(size, scale, tx, present),
+            )
             .with_modality(Modality::Owned),
         );
     }
@@ -1112,17 +1346,18 @@ impl App {
 
     /// Takes settings back from the Settings window: persists them, then
     /// applies live everything that does not need a restart.
-    fn apply_settings(&mut self, new: AppSettings) {
+    fn apply_settings(&mut self, mut new: AppSettings) {
         let old = self.config.load_settings();
+        // The form edited a copy taken when it opened; the session has moved
+        // on since — tabs opened and closed, files recently used.
+        new.tabs = old.tabs.clone();
+        new.last_active_tab_path = old.last_active_tab_path.clone();
+        new.recent_files = old.recent_files.clone();
+        new.window = old.window.clone();
         self.config.save_settings(&new);
 
         if new.theme != old.theme || new.theme_mode != old.theme_mode {
-            let palette =
-                resolve_palette(&new.theme, &new.theme_mode, Some(self.config.themes_dir()));
-            let metrics = self.ui.theme().metrics;
-            let mut theme = theme::from_palette(&new.theme, &new.theme_mode, &palette);
-            theme.metrics = metrics;
-            self.ui.set_theme(theme);
+            self.retheme(&new);
         }
         if new.font_size != old.font_size {
             self.mono.size_px = (new.font_size.max(6) as f32 * self.scale + 0.5) as u16;
@@ -1146,6 +1381,15 @@ impl App {
         }
         self.ui.invalidate_all();
         self.sync_chrome();
+    }
+
+    /// Recolours the window for `settings`, keeping the metrics — and with
+    /// them the display scale — it was built at.
+    fn retheme(&mut self, settings: &AppSettings) {
+        let metrics = self.ui.theme().metrics;
+        let mut theme = theme::for_settings(settings, self.config.themes_dir());
+        theme.metrics = metrics;
+        self.ui.set_theme(theme);
     }
 
     // --- the update check ----------------------------------------------
@@ -1237,14 +1481,9 @@ impl App {
                 s.word_wrap = !s.word_wrap;
                 self.apply_settings(s);
             }
-            Action::ToggleTheme => {
+            Action::ThemeMode(mode) => {
                 let mut s = self.config.load_settings();
-                s.theme_mode = if s.theme_mode == "light" {
-                    "dark"
-                } else {
-                    "light"
-                }
-                .into();
+                s.theme_mode = mode.into();
                 self.apply_settings(s);
             }
             Action::Profiles => self.open_profiles(),
@@ -1271,9 +1510,12 @@ impl App {
                 self.renaming = Some(index);
                 let tx = self.prompt_tx.clone();
                 self.pending_windows.push(
-                    WindowRequest::new(PromptWindow::config("Rename Tab"), move |size, scale| {
-                        PromptWindow::new(size, scale, "Name for this tab".into(), initial, tx)
-                    })
+                    WindowRequest::new(
+                        self.on_same_surface(PromptWindow::config("Rename Tab")),
+                        move |size, scale| {
+                            PromptWindow::new(size, scale, "Name for this tab".into(), initial, tx)
+                        },
+                    )
                     .with_modality(Modality::Modal),
                 );
             }
@@ -1408,9 +1650,28 @@ impl App {
             return;
         }
         self.memory_at = Instant::now() + MEMORY_INTERVAL;
-        let text = crate::memory::footprint()
-            .map(crate::memory::format)
-            .unwrap_or_default();
+        // What the open files hold, not what the process does: each tab's
+        // window of lines and its engine's line index, and the matches the
+        // find bar is holding. The rest of the process — the window, and on
+        // the GPU path a driver cache that comes and goes by 160 MB while
+        // frames are drawn — says nothing about the files.
+        let text = if self.tabs.is_empty() {
+            String::new()
+        } else {
+            let tabs: u64 = self
+                .tabs
+                .iter()
+                .map(|tab| {
+                    let lines = self
+                        .ui
+                        .widget::<LogView<Msg>>(tab.view)
+                        .map_or(0, |view| view.memory_bytes() as u64);
+                    lines + tab.tailer.counters().index_bytes()
+                })
+                .sum();
+            let bytes = tabs + self.file_search.memory_bytes() as u64;
+            format!("Files {}", crate::memory::format(bytes))
+        };
         let changed = self
             .ui
             .widget_mut::<StatusBar<Msg>>(self.status)
@@ -1418,6 +1679,13 @@ impl App {
         if changed {
             self.ui.invalidate(self.status);
         }
+    }
+
+    /// Reads the files' memory now rather than at the next tick, for an
+    /// offscreen snapshot that is over before one comes round.
+    pub(crate) fn debug_refresh_memory(&mut self) {
+        self.memory_at = Instant::now();
+        self.tick_memory();
     }
 
     /// Status line + follow box reflect the active tab.
@@ -1538,11 +1806,13 @@ impl App {
             Msg::TabContext(i) => self.open_tab_menu(i),
             Msg::NewTab => self.open_dialog(),
             Msg::Menu(which) => self.open_menu(which),
-            Msg::MenuPick(row) => {
+            Msg::MenuEvent(MenuEvent::Picked(row)) => {
                 self.close_menu();
                 let action = self.menu_actions.get(row).cloned().unwrap_or(Action::None);
                 self.run(action);
             }
+            Msg::MenuEvent(MenuEvent::Title(which)) => self.open_menu(which),
+            Msg::MenuEvent(MenuEvent::Dismissed) => self.close_menu(),
             Msg::Search(SearchMsg::Toggle(which)) => {
                 self.search.toggle(&mut self.ui, which);
                 self.apply_search();
@@ -1735,6 +2005,24 @@ impl DeniseApp for App {
         for (check, manual) in answers {
             self.show_update_check(check, manual);
         }
+        // The system switched between light and dark. A window following it
+        // recolours; one with a mode of its own comes out as it was.
+        if let Some(watcher) = &self.system_theme {
+            if watcher.try_iter().count() > 0 {
+                let settings = self.config.load_settings();
+                self.retheme(&settings);
+                self.ui.invalidate_all();
+            }
+        }
+        if !self.debug_scroll_y.is_empty() {
+            let dy = self.debug_scroll_y[self.debug_frame % self.debug_scroll_y.len()];
+            self.debug_frame += 1;
+            forwarded.push(InputEvent::PointerScroll {
+                delta_x: 0.0,
+                delta_y: dy,
+                position: Point::new(self.window.width as i32 / 2, self.window.height as i32 / 2),
+            });
+        }
         self.ui.handle(&forwarded);
         // The field reports on submit, not per keystroke, so typing is noticed
         // by comparing what is in it.
@@ -1752,6 +2040,32 @@ impl DeniseApp for App {
         for m in messages {
             self.handle_message(m);
         }
+        if self.saves_session {
+            self.keep_session();
+        }
+        if let Some((left, due)) = self.debug_menu_cycle {
+            if Instant::now() >= due {
+                let was = if self.ui.popup_open() {
+                    "open"
+                } else {
+                    "closed"
+                };
+                eprintln!(
+                    "menu {was}: {}",
+                    crate::memory::footprint()
+                        .map(crate::memory::format)
+                        .unwrap_or_default()
+                );
+                if self.ui.popup_open() {
+                    self.close_menu();
+                } else {
+                    self.open_menu(0);
+                }
+                self.debug_menu_cycle =
+                    (left > 1).then(|| (left - 1, Instant::now() + Duration::from_secs(1)));
+            }
+        }
+        self.sync_menubar();
         if self.ui.needs_paint() {
             let pending = self.ui.pending_damage();
             if pending.is_empty() {
@@ -1765,8 +2079,21 @@ impl DeniseApp for App {
     }
 
     fn render(&mut self, frame: &mut Frame<'_>, _damage: &[Rect]) {
+        // The software path: `Ui::paint` takes the frame itself, so a scrolled
+        // viewport can be moved rather than redrawn.
+        let started = Instant::now();
         self.ui.paint(frame);
         self.ui.presented();
+        self.trace_frame("software", started);
+    }
+
+    fn paint(&mut self, pen: &mut Pen<'_>, age: BufferAge, _damage: &[Rect]) -> bool {
+        // The GPU path draws through a pen over the swapchain.
+        let started = Instant::now();
+        self.ui.paint_with(pen, age);
+        self.ui.presented();
+        self.trace_frame("gpu", started);
+        true
     }
 
     fn take_windows(&mut self) -> Vec<WindowRequest> {
@@ -1792,7 +2119,10 @@ impl DeniseApp for App {
         // Engine events arrive on their own threads and cannot wake the loop
         // yet, so poll them at the tail cadence while a file is open. With no
         // file open the status bar's memory figure is the only thing moving.
-        let poll = Some(if self.tabs.is_empty() {
+        let poll = Some(if !self.debug_scroll_y.is_empty() {
+            // The synthetic gesture runs at a display's pace.
+            Duration::from_millis(8)
+        } else if self.tabs.is_empty() {
             MEMORY_INTERVAL
         } else {
             Duration::from_millis(100)

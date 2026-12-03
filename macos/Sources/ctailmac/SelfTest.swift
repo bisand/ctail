@@ -197,6 +197,7 @@ enum SelfTest {
         let store2 = ConfigStore(root: tmp.appendingPathComponent("empty"))
         eq(store2.loadSettings().bufferSize, 10_000, "default bufferSize")
         eq(store2.loadSettings().activeProfile, "Common Logs", "default activeProfile")
+        eq(store2.loadSettings().themeMode, "system", "default themeMode follows the system")
 
         // lenient decode
         let json = #"{"bufferSize": 500, "theme": "dracula", "unknownKey": true}"#
@@ -366,23 +367,11 @@ enum SelfTest {
     // MARK: - AI suite (network-free parts, through the engine)
 
     static func aiSuite() {
-        // Endpoint resolution per provider/base.
-        eq(aiCompletionsUrl(endpoint: "https://api.openai.com"),
-           "https://api.openai.com/v1/chat/completions", "openai endpoint")
-        eq(aiCompletionsUrl(endpoint: "https://api.githubcopilot.com"),
-           "https://api.githubcopilot.com/chat/completions", "copilot endpoint")
-        eq(aiCompletionsUrl(endpoint: "http://localhost:11434/v1"),
-           "http://localhost:11434/v1/chat/completions", "ollama /v1 endpoint")
-        eq(aiCompletionsUrl(endpoint: "https://x/v1/chat/completions"),
-           "https://x/v1/chat/completions", "already-full endpoint untouched")
-        eq(AIService.defaultEndpoint(for: "openai"), "https://api.openai.com", "default openai endpoint")
-
-        // Anthropic provider: endpoint/model defaults + /v1/messages URL building.
-        eq(AIService.defaultEndpoint(for: "anthropic"), "https://api.anthropic.com", "default anthropic endpoint")
+        // The endpoint is a full URL, used as typed; the defaults are full URLs too.
+        eq(AIService.defaultEndpoint(for: "openai"), "https://api.openai.com/v1/chat/completions", "default openai endpoint")
+        eq(AIService.defaultEndpoint(for: "anthropic"), "https://api.anthropic.com/v1/messages", "default anthropic endpoint")
+        eq(AIService.defaultEndpoint(for: "custom"), "", "custom has no default endpoint")
         eq(AIService.defaultModel(for: "anthropic"), "claude-sonnet-4-6", "default anthropic model")
-        eq(aiMessagesUrl(endpoint: "https://api.anthropic.com"), "https://api.anthropic.com/v1/messages", "anthropic messages URL")
-        eq(aiMessagesUrl(endpoint: "https://proxy/v1"), "https://proxy/v1/messages", "anthropic /v1 endpoint")
-        eq(aiMessagesUrl(endpoint: "https://proxy/v1/messages"), "https://proxy/v1/messages", "anthropic already-full endpoint untouched")
 
         // The CLI providers exist and are hidden only in the sandbox.
         eq(AIService.cliProviders, ["claude-cli", "codex-cli"], "cli providers")
@@ -495,14 +484,16 @@ enum SelfTest {
         eq(received.last?.text, "line4", "appended text")
         eq(received.last?.number, 4, "appended number")
 
-        // Partial line not committed until its newline arrives.
+        // A last line left without its newline shows once the file is at rest
+        // (a one-line XML document is exactly that), and the newline arriving
+        // later does not add an empty line after it.
         appendText("partial-no-newline")
-        settle(0.25)
-        eq(received.count, 4, "partial line not delivered yet")
-        eq(t.totalLines, 4, "partial line not counted yet")
+        check(pump { received.count == 5 }, "an unterminated last line shows once the file is at rest")
+        eq(received.last?.text, "partial-no-newline", "unterminated line text")
+        eq(t.totalLines, 5, "unterminated line is counted")
         appendText("\n")
-        check(pump { received.count == 5 }, "partial completes on newline")
-        eq(received.last?.text, "partial-no-newline", "completed partial text")
+        settle(0.25)
+        eq(received.count, 5, "its late newline adds no empty line")
 
         // Truncation -> reset + re-read.
         received = []

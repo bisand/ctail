@@ -5,9 +5,8 @@
 
 use ctail_core::{Highlighter, LogLine, Rule, SearchMatcher};
 use denise::{
-    Color, ElementState, InputEvent, KeyCode, Modifiers, Point, PointerButton, Rect, Role,
+    Color, ElementState, InputEvent, KeyCode, Modifiers, Pen, Point, PointerButton, Rect, Role,
 };
-use denise_render::Canvas;
 use denise_text::{TextEngine, TextStyle};
 use denise_ui::widget::{Event, EventCtx, Handled, PaintCtx, Widget};
 use std::cell::{Cell, RefCell};
@@ -145,6 +144,9 @@ pub struct LogView<M> {
     /// know how tall a wrapped line turned out.
     wrap_width: Cell<i32>,
     painted: RefCell<Vec<(usize, i32, i32)>>,
+    /// Rows actually drawn by the last paint, as against merely placed on
+    /// `painted`: the measure of what a scroll saved. For the trace.
+    drawn: Cell<usize>,
     /// Pixels the text is scrolled sideways. The gutter stays put; only the
     /// text moves. Always 0 with word wrap, which has no sideways to go.
     scroll_x: i32,
@@ -210,6 +212,7 @@ impl<M: 'static> LogView<M> {
             styles: Vec::new(),
             visible: Cell::new(0),
             wrap_width: Cell::new(0),
+            drawn: Cell::new(0),
             painted: RefCell::new(Vec::new()),
             scroll_x: 0,
             widest: 0,
@@ -292,6 +295,29 @@ impl<M: 'static> LogView<M> {
 
     pub fn total_lines(&self) -> i64 {
         self.total_lines
+    }
+
+    /// Bytes this view holds for its file: the lines in the window, their
+    /// highlighting, and the rows a search or filter picked out. Summed when
+    /// asked — every two seconds, over a window of ten thousand lines by
+    /// default — rather than kept current everywhere lines come and go.
+    pub fn memory_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let lines = self.lines.capacity() * size_of::<LogLine>()
+            + self.lines.iter().map(|l| l.text.capacity()).sum::<usize>();
+        let styled = self.styled.borrow();
+        let highlighting = styled.capacity() * (size_of::<i64>() + size_of::<Rc<Styled>>())
+            + styled
+                .values()
+                .map(|s| {
+                    // An `Rc`'s allocation carries its two counts beside the value.
+                    2 * size_of::<usize>()
+                        + size_of::<Styled>()
+                        + s.runs.capacity() * size_of::<(usize, usize, Option<u32>)>()
+                })
+                .sum::<usize>();
+        let search = (self.filtered.capacity() + self.matches.capacity()) * size_of::<usize>();
+        lines + highlighting + search
     }
 
     pub fn first_number(&self) -> Option<i64> {
@@ -837,6 +863,64 @@ impl<M: 'static> LogView<M> {
         };
     }
 
+    /// Where the viewport is, as (top row, segment, pixels of it hidden,
+    /// following), for the scroll trace.
+    pub fn trace_position(&self) -> (usize, usize, i32, bool, usize) {
+        (
+            self.top,
+            self.top_seg,
+            self.sub_px,
+            self.follow,
+            self.drawn.get(),
+        )
+    }
+
+    /// Visual rows from one viewport position to another: positive when `to`
+    /// is further down the file. Without wrapping that is arithmetic; with it
+    /// the lines in between are measured, and a jump too long to be worth
+    /// measuring — more than two screens — answers `None`, which is also
+    /// too far to move pixels for.
+    fn rows_between(
+        &self,
+        text: &mut TextEngine,
+        from: (usize, usize),
+        to: (usize, usize),
+    ) -> Option<i64> {
+        if !self.wrap {
+            return Some(to.0 as i64 - from.0 as i64);
+        }
+        let (a, b, sign) = if from <= to {
+            (from, to, 1)
+        } else {
+            (to, from, -1)
+        };
+        if b.0 - a.0 > self.visible_rows() * 2 {
+            return None;
+        }
+        let width = self.wrap_width.get();
+        let rows = if a.0 == b.0 {
+            b.1 as i64 - a.1 as i64
+        } else {
+            let mut rows = self.seg_count(text, a.0, width) as i64 - a.1 as i64;
+            for row in a.0 + 1..b.0 {
+                rows += self.seg_count(text, row, width) as i64;
+            }
+            rows + b.1 as i64
+        };
+        Some(rows * sign)
+    }
+
+    /// The part of the widget a vertical scroll moves: everything but the
+    /// sideways scrollbar along the bottom, when there is one, which stays
+    /// where it is and is repainted.
+    fn moving_area(&self, bounds: Rect) -> Rect {
+        if !self.wrap && self.max_scroll_x() > 0 {
+            Rect::new(bounds.x, bounds.y, bounds.width, bounds.height - 6)
+        } else {
+            bounds
+        }
+    }
+
     pub fn visible_rows(&self) -> usize {
         self.visible.get().max(1)
     }
@@ -962,7 +1046,7 @@ impl<M: 'static> Widget<M> for LogView<M> {
         true
     }
 
-    fn paint(&self, ctx: &mut PaintCtx<'_>, canvas: &mut Canvas<'_>) {
+    fn paint(&self, ctx: &mut PaintCtx<'_>, canvas: &mut Pen<'_>) {
         let bounds = ctx.bounds;
         let theme = ctx.theme;
         let style = self.style;
@@ -1017,6 +1101,7 @@ impl<M: 'static> Widget<M> for LogView<M> {
 
         let mut painted = self.painted.borrow_mut();
         painted.clear();
+        let mut drawn = 0;
         // The top row starts above the viewport by whatever part of it has
         // been scrolled past; the canvas is clipped to the widget, so the part
         // that is off the top simply is not drawn.
@@ -1034,6 +1119,18 @@ impl<M: 'static> Widget<M> for LogView<M> {
             let height = shown as i32 * row_h;
             let row = Rect::new(bounds.x, y, bounds.width, height);
             painted.push((index, y - bounds.y, height));
+            // Only the rows the clip reaches are drawn. After a scroll the tree
+            // has moved the others and asks for the strip that came into view,
+            // and laying out seventy lines of text to draw two is what the
+            // move was meant to save. The row is still on the record above:
+            // hit-testing needs every row, drawn or not.
+            if !row.intersects(&canvas.clip()) {
+                y += height;
+                index += 1;
+                skip = 0;
+                continue;
+            }
+            drawn += 1;
             let mut pen = canvas.with_clip(row);
             let styled = self.styled(line);
             let line_style =
@@ -1130,6 +1227,8 @@ impl<M: 'static> Widget<M> for LogView<M> {
             skip = 0;
         }
 
+        self.drawn.set(drawn);
+
         // A thin bar along the bottom says how much lies to either side, as a
         // scroll view's would; nothing is drawn when everything fits.
         let max_x = self.max_scroll_x();
@@ -1197,6 +1296,12 @@ impl<M: 'static> Widget<M> for LogView<M> {
                 if whole != 0.0 {
                     self.scroll_pixels(whole as i32, row_h, ctx);
                 }
+                if crate::trace::enabled() {
+                    crate::trace::log(format_args!(
+                        "scroll dy={delta_y} px={pixels} whole={whole} top={} seg={} sub={} follow={} row_h={row_h}",
+                        self.top, self.top_seg, self.sub_px, self.follow
+                    ));
+                }
                 // A view already against the end of the file has nothing to
                 // show for a gesture that would take it further. Reporting the
                 // event as handled would repaint and present an identical
@@ -1205,6 +1310,21 @@ impl<M: 'static> Widget<M> for LogView<M> {
                 // which is what makes a log that is not moving shimmer.
                 if (self.top, self.top_seg, self.sub_px, self.follow) == before && !moved {
                     return Handled::No;
+                }
+                // A vertical move and nothing else is one the tree can make by
+                // shifting the rows already on screen and asking for the strip
+                // that came into view. Not while following, when paint pins the
+                // view to the end and `top` says nothing about where the rows
+                // were; not with a sideways move, which every row is part of.
+                if !moved && !before.3 && !self.follow {
+                    let rows =
+                        self.rows_between(ctx.text, (before.0, before.1), (self.top, self.top_seg));
+                    let dy = rows
+                        .map(|rows| rows * row_h as i64 + (self.sub_px - before.2) as i64)
+                        .filter(|dy| *dy != 0 && dy.unsigned_abs() < bounds.height as u64);
+                    if let Some(dy) = dy {
+                        ctx.scrolled(self.moving_area(bounds), Point::new(0, dy as i32));
+                    }
                 }
                 Handled::Yes
             }
@@ -1376,6 +1496,25 @@ mod tests {
     /// Width of `n` characters of the built-in font, which is fixed-width.
     fn cols(text: &mut TextEngine, style: TextStyle, n: i32) -> i32 {
         text.measure_line(style, "0") * n
+    }
+
+    #[test]
+    fn the_memory_a_view_reports_covers_the_lines_it_holds() {
+        let texts = [
+            "first line",
+            "a second, rather longer line of text",
+            "third",
+        ];
+        let (v, _, _) = view(&texts);
+        let text: usize = texts.iter().map(|t| t.len()).sum();
+        let slots = texts.len() * std::mem::size_of::<LogLine>();
+        assert!(
+            v.memory_bytes() >= text + slots,
+            "{} bytes reported for {text} bytes of text in {slots} bytes of slots",
+            v.memory_bytes()
+        );
+        let (empty, _, _) = view(&[]);
+        assert!(empty.memory_bytes() < v.memory_bytes());
     }
 
     #[test]

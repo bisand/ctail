@@ -12,8 +12,10 @@
 use crate::theme;
 use crate::widgets::TextBlock;
 use ctail_core::ai::{self, copilot, AiError, AiMessage};
-use ctail_core::{resolve_palette, AppSettings, ConfigStore, Profile};
-use denise::{DamageTracker, ElementState, Frame, InputEvent, KeyCode, Rect, Role, Size};
+use ctail_core::{AppSettings, ConfigStore, Profile};
+use denise::{
+    BufferAge, DamageTracker, ElementState, Frame, InputEvent, KeyCode, Pen, Rect, Role, Size,
+};
 use denise_text::TextStyle;
 use denise_ui::widgets::{Align, Button, Label, TextInput};
 use denise_ui::{NodeId, Ui};
@@ -84,19 +86,14 @@ impl AssistantWindow {
             size: SIZE,
             resizable: false,
             frame_interval: Duration::from_nanos(1_000_000_000 / 60),
+            ..WindowConfig::default()
         }
     }
 
     pub fn new(size: Size, scale: f32, log: String, tx: Sender<AssistantEvent>) -> Self {
         let config = ConfigStore::new(None);
         let settings = config.load_settings();
-        let palette = resolve_palette(
-            &settings.theme,
-            &settings.theme_mode,
-            Some(config.themes_dir()),
-        );
-        let theme =
-            theme::from_palette(&settings.theme, &settings.theme_mode, &palette).scaled(scale);
+        let theme = theme::for_settings(&settings, config.themes_dir()).scaled(scale);
         let mut ui: Ui<Msg> = Ui::new(size, theme);
         // Every platform this runs on draws the pointer itself. Denise's own
         // sprite would be a second arrow a frame behind the real one, drawn
@@ -405,8 +402,17 @@ impl DeniseApp for AssistantWindow {
     }
 
     fn render(&mut self, frame: &mut Frame<'_>, _damage: &[Rect]) {
+        // The software path: `Ui::paint` takes the frame itself, so a scrolled
+        // viewport can be moved rather than redrawn.
         self.ui.paint(frame);
         self.ui.presented();
+    }
+
+    fn paint(&mut self, pen: &mut Pen<'_>, age: BufferAge, _damage: &[Rect]) -> bool {
+        // The GPU path draws through a pen over the swapchain.
+        self.ui.paint_with(pen, age);
+        self.ui.presented();
+        true
     }
 
     fn exit_requested(&self) -> bool {
