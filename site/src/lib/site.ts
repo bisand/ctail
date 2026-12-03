@@ -9,8 +9,6 @@ export const site = {
 	discussions: 'https://github.com/bisand/ctail/discussions',
 	releases: 'https://github.com/bisand/ctail/releases',
 	latestRelease: 'https://github.com/bisand/ctail/releases/latest',
-	// The last release of the previous, Wails-based cross-platform edition.
-	previousEdition: 'https://github.com/bisand/ctail/releases/tag/v0.9.9',
 	security: 'https://github.com/bisand/ctail/blob/main/SECURITY.md',
 	license: 'https://github.com/bisand/ctail/blob/main/LICENSE',
 	appStore: 'https://apps.apple.com/app/ctail/id6808019248',

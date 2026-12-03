@@ -5,11 +5,11 @@
 	import Seo from '$lib/components/Seo.svelte';
 </script>
 
-<Seo title="Download" description="Download ctail for macOS from the Mac App Store or join the TestFlight beta. A Linux and Windows edition on the same engine is on its way; the previous cross-platform release is still on GitHub." />
+<Seo title="Download" description="Download ctail for macOS from the Mac App Store or join the TestFlight beta. Linux and Windows packages of the desktop app are on GitHub." />
 
 <div class="mx-auto max-w-6xl px-4 py-16">
 	<h1 class="text-4xl font-bold tracking-tight sm:text-5xl">Download</h1>
-	<p class="mt-4 max-w-2xl text-lg text-base-content/70">ctail for macOS is a native app distributed through the Mac App Store. A Linux and Windows edition built on the same engine is on its way; the previous cross-platform release is still on GitHub.</p>
+	<p class="mt-4 max-w-2xl text-lg text-base-content/70">ctail for macOS is a native app distributed through the Mac App Store. The desktop app for Linux and Windows, built on the same engine, is on GitHub.</p>
 
 	<div class="mt-12 grid gap-6 lg:grid-cols-3">
 		<div class="card card-border bg-base-200/60 lg:col-span-2">
@@ -60,20 +60,20 @@ swift build
 	<p class="mt-2 text-sm text-base-content/60">Use <code class="rounded bg-base-200 px-1 font-mono">make bundle</code> for a distributable <code class="rounded bg-base-200 px-1 font-mono">ctail.app</code>. Source builds have no App Store licensing, so Pro features can be enabled from the app menu in debug builds.</p>
 
 	<h2 class="mt-20 text-2xl font-bold tracking-tight">Linux and Windows</h2>
-	<p class="mt-2 max-w-2xl text-base-content/70">A new cross-platform edition of ctail is in development: the same Rust engine as the Mac app — tail-first opens, the background index, the highlighter and whole-file search — under a native window of its own, with no web view. It shares highlighting rules, profiles and themes with the Mac app. Watch the <a href={site.github} class="link" rel="noopener">repository</a> for the first release.</p>
+	<p class="mt-2 max-w-2xl text-base-content/70">The desktop app runs the same Rust engine as the Mac app — tail-first opens, the background index, the highlighter and whole-file search — in a native window with no web view. It shares highlighting rules, profiles and themes with the Mac app.</p>
 	<div class="mt-6 grid gap-4 sm:grid-cols-2">
 		<div class="card card-border bg-base-200/60">
 			<div class="card-body">
 				<h3 class="card-title text-base"><Icon name="terminal" class="h-5 w-5" /> Linux</h3>
-				<p class="text-sm text-base-content/70">Until then, the previous edition (0.9.9, built with Wails) is still available: .deb and .rpm packages plus a standalone binary. Needs GTK 3 and WebKit2GTK 4.1.</p>
-				<a href={site.previousEdition} class="btn btn-sm mt-2" rel="noopener">Previous edition 0.9.9</a>
+				<p class="text-sm text-base-content/70">Packages for Debian and Ubuntu (.deb), Fedora and RHEL (.rpm), Arch and Alpine, plus a tarball for any Linux with glibc 2.34 or newer. x86-64 and aarch64.</p>
+				<a href={site.latestRelease} class="btn btn-sm mt-2" rel="noopener">Latest release</a>
 			</div>
 		</div>
 		<div class="card card-border bg-base-200/60">
 			<div class="card-body">
 				<h3 class="card-title text-base"><Icon name="terminal" class="h-5 w-5" /> Windows</h3>
-				<p class="text-sm text-base-content/70">Until then, the previous edition (0.9.9, built with Wails) is still available as a single .exe, using the WebView2 runtime that ships with Windows 10 and 11.</p>
-				<a href={site.previousEdition} class="btn btn-sm mt-2" rel="noopener">Previous edition 0.9.9</a>
+				<p class="text-sm text-base-content/70">A zip with a single .exe for x86-64. The build is not signed, so SmartScreen asks on first launch: choose More info, then Run anyway.</p>
+				<a href={site.latestRelease} class="btn btn-sm mt-2" rel="noopener">Latest release</a>
 			</div>
 		</div>
 	</div>
