@@ -14,7 +14,7 @@ export const site = {
 	appStore: 'https://apps.apple.com/app/ctail/id6808019248',
 	author: 'André Biseth',
 	authorUrl: 'https://github.com/bisand',
-	version: '1.0.0',
+	version: '0.10.0',
 	minMacOS: 'macOS 13 Ventura'
 };
 
