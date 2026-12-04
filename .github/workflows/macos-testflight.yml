@@ -89,7 +89,7 @@ jobs:
           ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
         run: |
           VERSION="${{ inputs.marketing_version }}"
-          [ -z "$VERSION" ] && VERSION="$(cat ../VERSION 2>/dev/null || echo 1.0.0)"
+          [ -z "$VERSION" ] && VERSION="$(cat ../VERSION 2>/dev/null || echo 0.10.0)"
           echo "Building $VERSION (build ${{ github.run_number }})"
           xcodebuild -project ctail.xcodeproj -scheme ctail -configuration Release \
             -archivePath "$RUNNER_TEMP/ctail.xcarchive" \
